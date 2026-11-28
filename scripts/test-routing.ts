@@ -1,4 +1,4 @@
-import { route, DEFAULT_POLICY } from "../src/lib/routing";
+import { route, DEFAULT_POLICY } from "../src/lib/routing.ts";
 
 let failures = 0;
 function check(name: string, cond: boolean) {

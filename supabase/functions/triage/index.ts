@@ -531,7 +531,7 @@ async function triageTicket(admin: SupabaseClient, input: Record<string, unknown
   });
 }
 
-Deno.serve(async (req: Request) => {
+async function handle(req: Request): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
@@ -561,4 +561,18 @@ Deno.serve(async (req: Request) => {
     console.error("triage failed:", err);
     return json(500, { error: "internal_error" });
   }
-});
+}
+
+// Supabase hosting ignores TRIAGE_PORT and keeps Deno.serve defaults.
+// A local journey sets TRIAGE_PORT so the shipped handler binds loopback only.
+const triagePort = Deno.env.get("TRIAGE_PORT");
+if (triagePort) {
+  const port = Number(triagePort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error("invalid TRIAGE_PORT");
+    Deno.exit(1);
+  }
+  Deno.serve({ port, hostname: "127.0.0.1" }, handle);
+} else {
+  Deno.serve(handle);
+}
