@@ -65,17 +65,9 @@ See `.env.example` for the frontend variables.
 - **Daily cap, fail closed.** Every paid upstream fetch (each TypeSafe call, each embedding, each chat completion, including retries) and every write is counted in `usage_counters` through the service-role-only `increment_usage_counter` function. Over the cap returns `429 { "error": "daily_limit" }`; if the counter can't be read the function returns `503` and makes no paid call.
 - `usage_counters`, `increment_usage_counter` and `match_kb_articles` are not reachable with the anon key.
 
-## Screenshots
+## Local verification
 
-![Inbox and ticket detail](docs/screenshots/inbox.png)
-
-![Jev triage panel](docs/screenshots/triage.png)
-
-![Human queue](docs/screenshots/human-queue.png)
-
-![Stats](docs/screenshots/stats.png)
-
-![Knowledge base](docs/screenshots/kb.png)
+Verified 2026-11-28 on Node v24: `npm run test:routing` (routing policy cases), `npm run typecheck`, `npm run lint` and `npm run build` pass. `node scripts/persist-ticket.mjs` proves a ticket persists through the shipped triage write path against a disposable local Postgres/PostgREST in Docker; it was accepted during the 2026-11-12 conversion and was not re-run here. The hosted Supabase path and live Jev/LLM calls were not exercised.
 
 ## Design decisions
 
