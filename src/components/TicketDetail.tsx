@@ -12,10 +12,9 @@ interface Props {
   kb: KbArticle[];
   policy: RoutingPolicy;
   onPolicyChange: (p: RoutingPolicy) => void;
-  onRefresh: () => void;
 }
 
-export default function TicketDetail({ ticket, triage, reply, kb, policy, onPolicyChange, onRefresh }: Props) {
+export default function TicketDetail({ ticket, triage, reply, kb, policy, onPolicyChange }: Props) {
   if (!ticket) {
     return (
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-8 text-center text-sm text-zinc-500 lg:h-[calc(100vh-320px)] flex flex-col items-center justify-center">

@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect } from "react";
-import { Loader2, Inbox, BarChart3, BookOpen, Users, AlertTriangle } from "lucide-react";
+import { Loader2, Inbox, Users, AlertTriangle } from "lucide-react";
 import { supabase, type Ticket, type TriageRecord, type Reply, type KbArticle } from "@/lib/supabase";
 import { DEFAULT_POLICY, type RoutingPolicy } from "@/lib/routing";
 import { DEMO_TICKETS } from "@/lib/demoTickets";
@@ -180,7 +180,6 @@ export default function App() {
                 kb={kb}
                 policy={policy}
                 onPolicyChange={setPolicy}
-                onRefresh={refreshAll}
               />
               <HumanQueue
                 tickets={escalated}
