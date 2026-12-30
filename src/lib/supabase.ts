@@ -8,7 +8,7 @@ export const supabase = createClient(
 
 export type Department = "billing" | "technical" | "account" | "human";
 export type Priority = "P1" | "P2" | "P3";
-export type TicketStatus = "open" | "auto_replied" | "escalated" | "resolved";
+export type TicketStatus = "open" | "approved" | "escalated" | "resolved";
 
 export interface Ticket {
   id: string;
@@ -37,6 +37,8 @@ export interface TriageRecord {
 }
 
 export interface Reply {
+  review_candidate: boolean;
+  reviewed_by: string | null;
   id: string;
   ticket_id: string;
   department: string;

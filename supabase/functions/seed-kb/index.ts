@@ -1,3 +1,4 @@
+import { reviewer } from "../_shared/review.ts";
 /*
 # Multi-Agent Support Desk — seed-kb edge function
 
@@ -52,7 +53,7 @@ export const SEED_ARTICLES: SeedArticle[] = [
   {
     department: "billing",
     title: "Refund policy",
-    body: "Lumen Analytics offers a full refund within 14 days of a charge. Refunds between $0 and $500 can be issued automatically by the billing agent. Refunds over $500 always require human approval from a billing manager before being promised to the customer. Annual plans are refunded pro-rata for unused months. To request a refund, the customer must reply from the account's primary email.",
+    body: "Lumen Analytics offers a full refund within 14 days of a charge. All refunds require manual review. Refunds over $500 always require human approval from a billing manager before being promised to the customer. Annual plans are refunded pro-rata for unused months. To request a refund, the customer must reply from the account's primary email.",
   },
   {
     department: "billing",
@@ -145,7 +146,7 @@ function dailyLimit(): number {
   if (raw === undefined || raw.trim() === "") return DEFAULT_DAILY_LIMIT;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) {
-    console.error("invalid DAILY_CALL_LIMIT, using default");
+    console.error("Support operation failed");
     return DEFAULT_DAILY_LIMIT;
   }
   return n;
@@ -159,16 +160,16 @@ async function consumeCap(admin: SupabaseClient, counter: string): Promise<CapRe
   try {
     const { data, error } = await admin.rpc("increment_usage_counter", { p_fn: counter });
     if (error) {
-      console.error(`cap check failed for ${counter}:`, error.message);
+      console.error("Support operation failed");
       return "unavailable";
     }
     if (typeof data !== "number" || !Number.isInteger(data)) {
-      console.error(`cap check returned a non-integer for ${counter}:`, data);
+      console.error("Support operation failed");
       return "unavailable";
     }
     return data <= dailyLimit() ? "ok" : "daily_limit";
-  } catch (err) {
-    console.error(`cap check threw for ${counter}:`, err);
+  } catch {
+    console.error("Support operation failed");
     return "unavailable";
   }
 }
@@ -232,9 +233,9 @@ async function paidFetchJson<T>(
     let res: Response;
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    } catch (err) {
+    } catch {
       elapsedMs += performance.now() - startedAt;
-      console.error(`${counter}: network error on attempt ${attempt}:`, err);
+      console.error("Support operation failed");
       if (attempt < MAX_UPSTREAM_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 500 * attempt));
         continue;
@@ -243,9 +244,9 @@ async function paidFetchJson<T>(
     }
 
     if (!res.ok) {
-      const detail = await res.text().catch(() => "");
+      await res.body?.cancel();
       elapsedMs += performance.now() - startedAt;
-      console.error(`${counter}: upstream HTTP ${res.status} on attempt ${attempt}: ${detail.slice(0, 500)}`);
+      console.error("Support operation failed");
       if ((res.status === 429 || res.status === 529) && attempt < MAX_UPSTREAM_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 500 * attempt));
         continue;
@@ -257,8 +258,8 @@ async function paidFetchJson<T>(
       const data = (await res.json()) as T;
       elapsedMs += performance.now() - startedAt;
       return { ok: true, data, elapsedMs };
-    } catch (err) {
-      console.error(`${counter}: invalid JSON from upstream:`, err);
+    } catch {
+      console.error("Support operation failed");
       return { ok: false, reason: "upstream_error" };
     }
   }
@@ -307,7 +308,7 @@ async function embedArticle(
   if (!res.ok) return res;
   const embedding = res.data.data?.[0]?.embedding;
   if (!Array.isArray(embedding) || embedding.length === 0) {
-    console.error("embeddings response contained no vector");
+    console.error("Support operation failed");
     return { ok: false, reason: "upstream_error" };
   }
   return { ok: true, embedding };
@@ -442,10 +443,13 @@ Deno.serve(async (req: Request) => {
 
     const admin = adminClient();
     if (!admin) {
-      console.error("missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
+      console.error("Support operation failed");
       return json(503, { error: "service_unavailable" });
     }
 
+    const user = await reviewer(req, admin);
+    if (!user) return json(403, {error: "reviewer_required"});
+    if (user.app_metadata.curator !== true) return json(403, {error:"curator_required"});
     switch (input.action ?? "seed") {
       case "seed":
         return await seed(admin, input);
@@ -456,7 +460,7 @@ Deno.serve(async (req: Request) => {
     }
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, { error: err.code });
-    console.error("seed-kb failed:", err);
+    console.error("Support operation failed");
     return json(500, { error: "internal_error" });
   }
 });

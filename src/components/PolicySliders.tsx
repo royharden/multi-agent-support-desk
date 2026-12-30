@@ -9,9 +9,9 @@ interface Props {
 const FIELDS: { key: keyof RoutingPolicy; label: string; hint: string }[] = [
   { key: "humanThreshold", label: "Human threshold", hint: "needs_human ≥ → human" },
   { key: "furyScore", label: "Fury score", hint: "frustration ≥ → human" },
-  { key: "minDeptConfidence", label: "Min dept confidence", hint: "below → human" },
+  { key: "minDeptConfidence", label: "Min dept confidence", hint: "floor 0.6 · below → human" },
   { key: "urgentThreshold", label: "Urgent threshold", hint: "≥ → P1" },
-  { key: "agentMinConfidence", label: "Agent min confidence", hint: "below → human review" },
+  { key: "agentMinConfidence", label: "Agent min confidence", hint: "floor 0.5 · below → hold" },
 ];
 
 export default function PolicySliders({ policy, onChange }: Props) {

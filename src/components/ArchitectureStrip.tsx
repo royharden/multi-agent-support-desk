@@ -44,7 +44,7 @@ export default function ArchitectureStrip() {
           <span className="text-zinc-600">→</span>
           <div className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5">
             <FileText className="h-3.5 w-3.5 text-zinc-400" />
-            <span className="font-medium text-zinc-200">Reply draft</span>
+            <span className="font-medium text-zinc-200">Reviewer approval</span>
           </div>
         </div>
       </div>

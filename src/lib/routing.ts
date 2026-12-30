@@ -35,6 +35,7 @@ export const DEFAULT_POLICY: RoutingPolicy = {
 };
 
 export interface TriageLike {
+  urgent?: number;
   needs_human: number;
   frustrationScore: number;
   department: Department;
@@ -87,7 +88,7 @@ export function route(
     firedRules.length > 0 ? "human" : (answers.department as Exclude<Department, "uncertain">);
 
   const priority: Priority =
-    answers.needs_human >= policy.urgentThreshold
+    Math.max(answers.urgent ?? 0, answers.needs_human) >= policy.urgentThreshold
       ? "P1"
       : answers.frustrationScore >= 1.5
         ? "P2"

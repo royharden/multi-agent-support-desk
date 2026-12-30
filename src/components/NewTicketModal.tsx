@@ -5,7 +5,7 @@ import { RoutingPolicy } from "@/lib/routing";
 
 interface Props {
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (message?:string) => void;
   policy: RoutingPolicy;
   mockAgents: boolean;
 }
@@ -26,8 +26,8 @@ export default function NewTicketModal({ onClose, onCreated, policy, mockAgents 
       const [ticket] = await createTickets([
         { subject, body, customer_tier: tier, prior_contacts_7d: prior },
       ]);
-      await processTicket(ticket, policy, mockAgents);
-      onCreated();
+      const result = await processTicket(ticket, policy, mockAgents);
+      onCreated(result.error ? "Ticket saved. Processing paused. Check the review queue." : undefined);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "failed to create ticket");

@@ -1,0 +1,12 @@
+[
+ ["Please refund my invoice","billing","human","P1"],
+ ["I need my money back","billing","human","P1"],
+ ["Chargeback on my card","billing","human","P1"],
+ ["My account was hacked","account","human","P1"],
+ ["Export timeout","technical","technical","P3"],
+ ["Invoice download","billing","billing","P3"],
+ ["Change email","account","account","P3"],
+ ["What is this?","uncertain","human","P3"],
+ ["Refunds for annual plans","billing","human","P1"],
+ ["Password reset","account","account","P3"]
+]
