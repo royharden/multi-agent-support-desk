@@ -37,8 +37,8 @@ export default function StatsPage({ tickets, triage, judgeCostsEditable }: Props
     ? Math.round(triage.reduce((s, t) => s + t.latency_ms, 0) / triage.length)
     : 0;
   const totalCost = triage.reduce((s, t) => s + Number(t.cost_usd), 0);
-  const autoReplied = tickets.filter((t) => t.status === "auto_replied").length;
-  const automationRate = tickets.length ? Math.round((autoReplied / tickets.length) * 100) : 0;
+  const approved = tickets.filter((t) => t.status === "approved").length;
+  const approvalRate = tickets.length ? Math.round((approved / tickets.length) * 100) : 0;
   const p1Count = tickets.filter((t) => t.priority === "P1").length;
 
   const judgeCostUsd = useMemo(() => {
@@ -54,8 +54,8 @@ export default function StatsPage({ tickets, triage, judgeCostsEditable }: Props
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard icon={Zap} label="P1 tickets" value={String(p1Count)} accent="text-red-300" />
         <StatCard icon={Clock} label="Avg Jev latency" value={`${avgLatency} ms`} accent="text-sky-300" />
-        <StatCard icon={TrendingUp} label="Automation rate" value={`${automationRate}%`} accent="text-emerald-300" />
-        <StatCard icon={Coins} label="Total Jev cost" value={`$${totalCost.toFixed(6)}`} accent="text-violet-300" />
+        <StatCard icon={TrendingUp} label="Awaiting resolution" value={`${approvalRate}%`} accent="text-emerald-300" />
+        <StatCard icon={Coins} label="Estimated Jev cost" value={`$${totalCost.toFixed(6)}`} accent="text-violet-300" />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -89,7 +89,7 @@ export default function StatsPage({ tickets, triage, judgeCostsEditable }: Props
             Jev cost vs. LLM-judge estimate
           </div>
           <div className="mt-4 space-y-3">
-            <CostRow label="Jev triage (actual)" value={totalCost} highlight />
+            <CostRow label="Jev triage (estimate)" value={totalCost} highlight />
             <CostRow label={`LLM judge (${tickets.length} tickets)`} value={judgeCostUsd} />
             {tickets.length > 0 && (
               <div className="text-[11px] text-zinc-500">

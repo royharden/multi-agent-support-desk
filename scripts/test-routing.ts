@@ -48,13 +48,14 @@ d = route(calmBilling, { ...DEFAULT_POLICY, humanThreshold: 0.02 });
 check("custom policy respected", d.route === "human");
 
 const urgentNonHuman = {
+  urgent: .9,
   needs_human: 0.1,
   frustrationScore: 0.4,
   department: "technical" as const,
   departmentConfidence: 0.75,
 };
 d = route(urgentNonHuman, { ...DEFAULT_POLICY, urgentThreshold: 0.6 });
-check("urgent + confident -> technical P3 (urgent only affects priority)", d.route === "technical" && d.priority === "P3");
+check("urgent + confident -> technical P1 (urgent only affects priority)", d.route === "technical" && d.priority === "P1");
 check("urgent does not fire a routing rule", d.firedRules.length === 0);
 
 if (failures > 0) {

@@ -14,6 +14,34 @@ import KbPage from "@/components/KbPage";
 import NewTicketModal from "@/components/NewTicketModal";
 
 export default function App() {
+  const [id,setId] = useState("");
+  const [message,setMessage] = useState("");
+  useEffect(() => {
+    const {data} = supabase.auth.onAuthStateChange((_,session) => {
+      const user = session?.user;
+      setId(user?.app_metadata.desk_role === "reviewer" ? user.id : "");
+      setMessage(user && user.app_metadata.desk_role !== "reviewer" ? "Reviewer access required" : "");
+    });
+    return () => data.subscription.unsubscribe();
+  },[]);
+  if (id) return <Desk key={id}/>;
+  return <main className="min-h-screen bg-zinc-950 text-white grid place-items-center">
+    <form className="grid gap-5 p-8 bg-zinc-900 border border-zinc-700 rounded-xl w-96" onSubmit={async e=>{
+      e.preventDefault();
+      const form=new FormData(e.currentTarget);
+      const {error}=await supabase.auth.signInWithPassword({email:String(form.get("email")),password:String(form.get("password"))});
+      if(error) setMessage("Sign-in failed");
+    }}>
+      <h1 className="text-xl font-semibold">Support desk · Reviewer sign-in</h1>
+      <label>Email<input required type="email" name="email" className="block w-full p-2 bg-zinc-800 rounded"/></label>
+      <label>Password<input required type="password" name="password" className="block w-full p-2 bg-zinc-800 rounded"/></label>
+      <button className="bg-sky-400 text-black p-2 rounded">Sign in</button>
+      {message && <p role="alert">{message}</p>}
+    </form>
+  </main>;
+}
+
+function Desk() {
   const [page, setPage] = useState<"desk" | "stats" | "kb">("desk");
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -21,7 +49,7 @@ export default function App() {
   const [replies, setReplies] = useState<Record<string, Reply>>({});
   const [kb, setKb] = useState<KbArticle[]>([]);
   const [policy, setPolicy] = useState<RoutingPolicy>(DEFAULT_POLICY);
-  const [mockAgents, setMockAgents] = useState(true);
+  const [mockAgents, setMockAgents] = useState(import.meta.env.VITE_SYNTHETIC_DRAFTS === "true");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showNewTicket, setShowNewTicket] = useState(false);
@@ -52,7 +80,7 @@ export default function App() {
     if (data) {
       const map: Record<string, Reply> = {};
       for (const row of data as unknown as Reply[]) {
-        if (!map[row.ticket_id]) map[row.ticket_id] = row;
+        if (row.review_candidate && !map[row.ticket_id]) map[row.ticket_id] = row;
       }
       setReplies(map);
     }
@@ -101,7 +129,7 @@ export default function App() {
   }, [fetchTickets, fetchTriage, fetchReplies]);
 
   const selected = tickets.find((t) => t.id === selectedId) ?? null;
-  const escalated = tickets.filter((t) => t.status === "escalated" || t.route === "human");
+  const escalated = tickets.filter((t) => t.status === "open" || t.status === "escalated" || t.status === "approved");
   const visibleTickets = queueFilter ? escalated : tickets;
 
   return (
@@ -188,7 +216,7 @@ export default function App() {
                 triage={triage}
                 replies={replies}
                 kb={kb}
-                onRefresh={refreshAll}
+                mock={mockAgents} policy={policy} onRefresh={refreshAll}
               />
             </div>
           </>
@@ -204,7 +232,7 @@ export default function App() {
       {showNewTicket && (
         <NewTicketModal
           onClose={() => setShowNewTicket(false)}
-          onCreated={refreshAll}
+          onCreated={(message)=>{ setError(message ?? null); refreshAll(); }}
           policy={policy}
           mockAgents={mockAgents}
         />

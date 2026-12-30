@@ -1,5 +1,5 @@
 import { FunctionsHttpError } from "@supabase/supabase-js";
-import { supabase, type Ticket, type TriageRecord, type Reply, type Department, type KbArticle } from "./supabase";
+import { supabase, type Ticket, type TriageRecord, type Reply, type KbArticle } from "./supabase";
 import { DEFAULT_POLICY, type RoutingPolicy, type RoutingDecision } from "./routing";
 
 // Mirrors the bounds enforced by the Edge Functions.
@@ -41,12 +41,9 @@ export async function createTickets(tickets: NewTicket[]): Promise<Ticket[]> {
   return result.tickets;
 }
 
-export async function approveReply(ticketId: string, body: string): Promise<void> {
-  await invokeFn("agent-reply", { action: "approve", ticket_id: ticketId, body });
-}
-
-export async function reassignTicket(ticketId: string, department: Department): Promise<void> {
-  await invokeFn("agent-reply", { action: "reassign", ticket_id: ticketId, department });
+export async function approveReply(ticketId: string, replyId: string): Promise<void> {
+  const result = await invokeFn<{ok:boolean}>("agent-reply", { action:"approve", ticket_id:ticketId, reply_id:replyId });
+  if(result?.ok !== true) throw Error("Approval unconfirmed");
 }
 
 export async function resolveTicket(ticketId: string): Promise<void> {
@@ -88,7 +85,7 @@ export async function processTicket(
     const triageRecord = triageResult.triage_record;
     const updatedTicket = triageResult.ticket;
 
-    if (triageResult.decision.route === "human") {
+    if (triageResult.decision.route === "human" && !triageRecord.fired_rules.some(r=>r.rule==="risk")) {
       return { ticket: updatedTicket, triageRecord, reply: null };
     }
 

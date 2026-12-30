@@ -1,29 +1,4 @@
-/*
-# Multi-Agent Support Desk — agent-reply edge function
-
-Specialist LLM agent (Billing / Technical / Account) that:
-1. Embeds the ticket text with text-embedding-3-small
-2. Retrieves top 3 KB articles per department via pgvector cosine similarity
-3. Calls an OpenAI-compatible /chat/completions endpoint with a department-specific prompt
-4. Applies the reply check and persists the draft
-
-Also performs the human-queue writes (approve & send, reassign, resolve), so
-the browser never writes to the tables directly.
-
-Secrets: OPENAI_API_KEY, optional OPENAI_BASE_URL, OPENAI_MODEL, DAILY_CALL_LIMIT.
-Uses SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY from env (never from the request).
-If no key, or mock=true, drafts canned replies citing real KB ids.
-
-POST { action: "draft", ticket_id, mock?, agent_min_confidence }
-  -> { reply, cited_article_ids, self_confidence, retrieved, used_mock, ticket, reply_record }
-POST { action: "approve", ticket_id, body }        -> { ok: true }
-POST { action: "reassign", ticket_id, department } -> { ok: true }
-POST { action: "resolve", ticket_id }              -> { ok: true }
-
-Every OpenAI fetch (embeddings and chat, including retries) and every write
-request is counted against the daily cap. The cap fails closed: an RPC error
-or a null/non-integer counter is a 503, over the cap is a 429 { error: "daily_limit" }.
-*/
+import { reviewer, risk, evidence } from "../_shared/review.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 
 const corsHeaders = {
@@ -42,7 +17,6 @@ const EMBEDDING_TIMEOUT_MS = 20_000;
 const CHAT_TIMEOUT_MS = 45_000;
 const CHAT_MAX_TOKENS = 800;
 const MAX_REQUEST_BYTES = 64 * 1024;
-const MAX_REPLY_CHARS = 8000;
 const MAX_TICKET_PROMPT_CHARS = 4200;
 const MAX_ARTICLE_PROMPT_CHARS = 4000;
 const MAX_KB_SCAN = 200;
@@ -56,19 +30,13 @@ interface KbArticle {
   title: string;
   body: string;
 }
-interface AgentOutput {
-  reply: string;
-  cited_article_ids: string[];
-  self_confidence: number;
-  retrieved: { id: string; title: string; score: number }[];
-  used_mock: boolean;
-}
 interface TicketRow {
   id: string;
   subject: string;
   body: string;
   customer_tier: string;
   route: string | null;
+  status: string;
 }
 
 const SYSTEM_PROMPTS: Record<string, string> = {
@@ -112,7 +80,7 @@ function dailyLimit(): number {
   if (raw === undefined || raw.trim() === "") return DEFAULT_DAILY_LIMIT;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) {
-    console.error("invalid DAILY_CALL_LIMIT, using default");
+    console.error("Support operation failed");
     return DEFAULT_DAILY_LIMIT;
   }
   return n;
@@ -126,16 +94,16 @@ async function consumeCap(admin: SupabaseClient, counter: string): Promise<CapRe
   try {
     const { data, error } = await admin.rpc("increment_usage_counter", { p_fn: counter });
     if (error) {
-      console.error(`cap check failed for ${counter}:`, error.message);
+      console.error("Support operation failed");
       return "unavailable";
     }
     if (typeof data !== "number" || !Number.isInteger(data)) {
-      console.error(`cap check returned a non-integer for ${counter}:`, data);
+      console.error("Support operation failed");
       return "unavailable";
     }
     return data <= dailyLimit() ? "ok" : "daily_limit";
-  } catch (err) {
-    console.error(`cap check threw for ${counter}:`, err);
+  } catch {
+    console.error("Support operation failed");
     return "unavailable";
   }
 }
@@ -199,9 +167,9 @@ async function paidFetchJson<T>(
     let res: Response;
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    } catch (err) {
+    } catch {
       elapsedMs += performance.now() - startedAt;
-      console.error(`${counter}: network error on attempt ${attempt}:`, err);
+      console.error("Support operation failed");
       if (attempt < MAX_UPSTREAM_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 500 * attempt));
         continue;
@@ -210,9 +178,9 @@ async function paidFetchJson<T>(
     }
 
     if (!res.ok) {
-      const detail = await res.text().catch(() => "");
+      await res.body?.cancel();
       elapsedMs += performance.now() - startedAt;
-      console.error(`${counter}: upstream HTTP ${res.status} on attempt ${attempt}: ${detail.slice(0, 500)}`);
+      console.error("Support operation failed");
       if ((res.status === 429 || res.status === 529) && attempt < MAX_UPSTREAM_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 500 * attempt));
         continue;
@@ -224,8 +192,8 @@ async function paidFetchJson<T>(
       const data = (await res.json()) as T;
       elapsedMs += performance.now() - startedAt;
       return { ok: true, data, elapsedMs };
-    } catch (err) {
-      console.error(`${counter}: invalid JSON from upstream:`, err);
+    } catch {
+      console.error("Support operation failed");
       return { ok: false, reason: "upstream_error" };
     }
   }
@@ -250,16 +218,12 @@ function parseThreshold(v: unknown): number {
   return v;
 }
 
-function parseDepartment(v: unknown): string {
-  if (typeof v !== "string" || !AGENT_DEPARTMENTS.includes(v)) throw new HttpError(422, "invalid_department");
-  return v;
-}
 
-async function loadTicket(admin: SupabaseClient, ticketId: string): Promise<TicketRow> {
+async function loadTicket(admin: SupabaseClient, actor: string, ticketId: string): Promise<TicketRow> {
   const { data, error } = await admin
     .from("tickets")
-    .select("id, subject, body, customer_tier, route")
-    .eq("id", ticketId)
+    .select("id, subject, body, customer_tier, route, status")
+    .eq("id", ticketId).eq("owner_id", actor)
     .maybeSingle();
   if (error) throw new Error(`ticket lookup failed: ${error.message}`);
   if (!data) throw new HttpError(404, "ticket_not_found");
@@ -274,7 +238,7 @@ async function deptArticles(admin: SupabaseClient, department: string): Promise<
     .select("id, department, title, body")
     .eq("department", department)
     .limit(MAX_KB_SCAN);
-  if (error) console.error("kb lookup failed:", error.message);
+  if (error) console.error("Support operation failed");
   return (data ?? []) as KbArticle[];
 }
 
@@ -290,8 +254,8 @@ async function vectorSearch(
     p_limit: 3,
   });
   if (error || !data) {
-    console.error("vector search failed, falling back to all dept articles:", error?.message);
-    return (await deptArticles(admin, department)).slice(0, 3);
+    console.error("Support operation failed");
+    throw new HttpError(503, "retrieval_failed");
   }
   return data as KbArticle[];
 }
@@ -310,7 +274,7 @@ async function keywordSearch(
     return { ...a, score };
   });
   scored.sort((x, y) => y.score - x.score);
-  return scored.slice(0, 3);
+  return scored.filter(a => a.score > 0).slice(0, 3);
 }
 
 function buildUserPrompt(ticket: TicketRow, articles: KbArticle[]): string {
@@ -328,65 +292,7 @@ ${kbContext}
 Draft the reply. After the reply, on a new line, output "CONFIDENCE: <0-1>" indicating how confident you are that your reply fully resolves the issue within policy. List the article ids you used on a line "CITED: <id1, id2>"`;
 }
 
-function parseLlmReply(content: string, articles: KbArticle[]): AgentOutput {
-  const confidenceMatch = content.match(/CONFIDENCE:\s*([0-9.]+)/i);
-  const citedMatch = content.match(/CITED:\s*(.+)/i);
-  const replyBody = content
-    .replace(/CONFIDENCE:.*$/im, "")
-    .replace(/CITED:.*$/im, "")
-    .trim();
-
-  let cited = citedMatch
-    ? citedMatch[1].split(",").map((s) => s.trim()).filter(Boolean)
-    : [];
-  if (cited.length === 0) cited = articles.map((a) => a.id);
-
-  const parsed = confidenceMatch ? parseFloat(confidenceMatch[1]) : NaN;
-  const confidence = Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : 0.5;
-
-  return {
-    reply: replyBody.slice(0, MAX_REPLY_CHARS),
-    cited_article_ids: cited.filter((id) => articles.some((a) => a.id === id)),
-    self_confidence: confidence,
-    retrieved: articles.map((a) => ({ id: a.id, title: a.title, score: 1 })),
-    used_mock: false,
-  };
-}
-
-function mockReply(
-  ticket: { subject: string; body: string },
-  articles: { id: string; title: string }[]
-): AgentOutput {
-  const primary = articles[0];
-  const secondary = articles[1];
-  const cited = articles.slice(0, 2);
-  const list = cited.map((a) => `- ${a.title}`).join("\n");
-
-  const reply = `Hi,
-
-Thanks for reaching out about "${ticket.subject}". Here's what I can share based on our knowledge base:
-
-${list}
-
-${primary ? `In short: ${primary.title}.` : ""}${secondary ? ` This is covered in more detail in "${secondary.title}" as well.` : ""}
-
-A member of our team will confirm this resolves your question. If anything in the above doesn't match what you're seeing, just reply and we'll pick it up from there.
-
-Best,
-Lumen Analytics Support`;
-
-  return {
-    reply,
-    cited_article_ids: cited.map((a) => a.id),
-    self_confidence: 0.62,
-    retrieved: articles.map((a, i) => ({ id: a.id, title: a.title, score: 1 - i * 0.1 })),
-    used_mock: true,
-  };
-}
-
-/* ---------- Actions ---------- */
-
-async function draftReply(admin: SupabaseClient, input: Record<string, unknown>): Promise<Response> {
+async function draftReply(admin: SupabaseClient, actor: string, input: Record<string, unknown>): Promise<Response> {
   const ticketId = parseUuid(input.ticket_id);
   const agentMinConfidence = parseThreshold(input.agent_min_confidence);
   const mock = input.mock === true;
@@ -394,14 +300,18 @@ async function draftReply(admin: SupabaseClient, input: Record<string, unknown>)
   const writeCap = await consumeCap(admin, WRITE_COUNTER);
   if (writeCap !== "ok") return capFailure(writeCap);
 
-  const ticket = await loadTicket(admin, ticketId);
-  const department = ticket.route ?? "";
+  const ticket = await loadTicket(admin, actor, ticketId);
+  if (ticket.status !== "escalated") return json(409, {error:"not_pending"});
+  const department = ticket.route === "human" && risk(ticket.subject+" "+ticket.body)
+    ? (/refund|money back|chargeback/i.test(ticket.subject+" "+ticket.body) ? "billing" : "account")
+    : ticket.route ?? "";
   if (!AGENT_DEPARTMENTS.includes(department)) return json(409, { error: "ticket_not_routed_to_agent" });
 
   const openAiKey = Deno.env.get("OPENAI_API_KEY");
   const baseUrl = Deno.env.get("OPENAI_BASE_URL") ?? "https://api.openai.com/v1";
   const openAiModel = Deno.env.get("OPENAI_MODEL") ?? "gpt-4o-mini";
-  const usedMock = mock || !openAiKey;
+  const usedMock = mock && Deno.env.get("ALLOW_SYNTHETIC") === "true";
+  if (!usedMock && (mock || !openAiKey)) return json(503, {error:"provider_unavailable"});
 
   const ticketText = `${ticket.subject}\n${ticket.body}`.slice(0, MAX_TICKET_PROMPT_CHARS);
   let articles: KbArticle[] = [];
@@ -418,9 +328,10 @@ async function draftReply(admin: SupabaseClient, input: Record<string, unknown>)
       },
       EMBEDDING_TIMEOUT_MS
     );
-    if (!emb.ok && emb.reason !== "upstream_error") return upstreamFailure(emb.reason);
+    if (!emb.ok) return upstreamFailure(emb.reason);
     const embedding = emb.ok ? emb.data.data?.[0]?.embedding : undefined;
-    if (Array.isArray(embedding) && embedding.length > 0) {
+    if (!Array.isArray(embedding) || embedding.length !== 1536) return json(502,{error:"bad_embedding"});
+    {
       articles = await vectorSearch(admin, department, embedding);
     }
     if (articles.length === 0) {
@@ -434,9 +345,9 @@ async function draftReply(admin: SupabaseClient, input: Record<string, unknown>)
     return json(404, { error: "no knowledge base articles found for this department" });
   }
 
-  let result: AgentOutput;
+  let content: string;
   if (usedMock) {
-    result = mockReply(ticket, articles);
+    content = "Thanks for contacting support. " + articles[0].body + "\nCITED: " + articles[0].id + "\nCONFIDENCE: 0.8";
   } else {
     const promptTicket = {
       ...ticket,
@@ -461,30 +372,11 @@ async function draftReply(admin: SupabaseClient, input: Record<string, unknown>)
       },
       CHAT_TIMEOUT_MS
     );
-    if (chat.ok) {
-      result = parseLlmReply(chat.data.choices?.[0]?.message?.content ?? "", articles);
-    } else if (chat.reason === "upstream_error") {
-      console.error("LLM call failed, falling back to mock");
-      result = mockReply(ticket, articles);
-    } else {
-      return upstreamFailure(chat.reason);
-    }
+    if (!chat.ok) return upstreamFailure(chat.reason);
+    content = chat.data.choices?.[0]?.message?.content ?? "";
   }
-
-  // Reply check: low self-confidence or no citations go to the human queue.
-  const needsReview =
-    result.self_confidence < agentMinConfidence || result.cited_article_ids.length === 0;
-  const status = needsReview ? "escalated" : "auto_replied";
-  const newRoute = needsReview ? "human" : department;
-
-  const { data: updatedTicket, error: updateErr } = await admin
-    .from("tickets")
-    .update({ status, route: newRoute })
-    .eq("id", ticketId)
-    .select("*")
-    .single();
-  if (updateErr) throw new Error(`ticket update failed: ${updateErr.message}`);
-
+  const result = evidence(content, articles.map(a => a.id), agentMinConfidence);
+  if (!result) return json(422,{error:"evidence_incomplete"});
   const { data: replyRecord, error: replyErr } = await admin
     .from("replies")
     .insert({
@@ -493,73 +385,13 @@ async function draftReply(admin: SupabaseClient, input: Record<string, unknown>)
       body: result.reply,
       cited_article_ids: result.cited_article_ids,
       self_confidence: result.self_confidence,
-      approved_by_human: false,
+      approved_by_human: false, review_candidate: true,
     })
     .select("*")
     .single();
   if (replyErr) throw new Error(`reply insert failed: ${replyErr.message}`);
 
-  return json(200, { ...result, ticket: updatedTicket, reply_record: replyRecord });
-}
-
-async function approveReply(admin: SupabaseClient, input: Record<string, unknown>): Promise<Response> {
-  const ticketId = parseUuid(input.ticket_id);
-  const body = input.body;
-  if (typeof body !== "string" || !body.trim()) throw new HttpError(400, "body is required");
-  if (body.length > MAX_REPLY_CHARS) throw new HttpError(422, "reply_too_long");
-
-  const cap = await consumeCap(admin, WRITE_COUNTER);
-  if (cap !== "ok") return capFailure(cap);
-
-  const ticket = await loadTicket(admin, ticketId);
-
-  const { data: latest, error: latestErr } = await admin
-    .from("replies")
-    .select("id")
-    .eq("ticket_id", ticketId)
-    .order("created_at", { ascending: false })
-    .limit(1);
-  if (latestErr) throw new Error(`reply lookup failed: ${latestErr.message}`);
-
-  if (latest && latest.length > 0) {
-    const { error } = await admin
-      .from("replies")
-      .update({ body, approved_by_human: true })
-      .eq("id", latest[0].id);
-    if (error) throw new Error(`reply update failed: ${error.message}`);
-  } else {
-    const { error } = await admin.from("replies").insert({
-      ticket_id: ticketId,
-      department: ticket.route ?? "billing",
-      body,
-      cited_article_ids: [],
-      self_confidence: 1,
-      approved_by_human: true,
-    });
-    if (error) throw new Error(`reply insert failed: ${error.message}`);
-  }
-
-  const { error: ticketErr } = await admin
-    .from("tickets")
-    .update({ status: "auto_replied" })
-    .eq("id", ticketId);
-  if (ticketErr) throw new Error(`ticket update failed: ${ticketErr.message}`);
-
-  return json(200, { ok: true });
-}
-
-async function updateTicket(
-  admin: SupabaseClient,
-  ticketId: string,
-  patch: { route?: string; status: string }
-): Promise<Response> {
-  const cap = await consumeCap(admin, WRITE_COUNTER);
-  if (cap !== "ok") return capFailure(cap);
-
-  const { data, error } = await admin.from("tickets").update(patch).eq("id", ticketId).select("id");
-  if (error) throw new Error(`ticket update failed: ${error.message}`);
-  if (!data || data.length === 0) return json(404, { error: "ticket_not_found" });
-  return json(200, { ok: true });
+  return json(200, { ...result, ticket, used_mock: usedMock, reply_record: replyRecord });
 }
 
 Deno.serve(async (req: Request) => {
@@ -575,28 +407,31 @@ Deno.serve(async (req: Request) => {
 
     const admin = adminClient();
     if (!admin) {
-      console.error("missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
+      console.error("Support operation failed");
       return json(503, { error: "service_unavailable" });
     }
 
+    const user = await reviewer(req, admin);
+    if (!user) return json(403, {error: "reviewer_required"});
     switch (input.action) {
       case "draft":
-        return await draftReply(admin, input);
+        return await draftReply(admin, user.id, input);
       case "approve":
-        return await approveReply(admin, input);
-      case "reassign":
-        return await updateTicket(admin, parseUuid(input.ticket_id), {
-          route: parseDepartment(input.department),
-          status: "open",
+      case "resolve": {
+        const cap = await consumeCap(admin, WRITE_COUNTER);
+        if (cap !== "ok") return capFailure(cap);
+        const {data,error} = await admin.rpc("review_ticket", {
+          actor:user.id, target:parseUuid(input.ticket_id), operation:input.action,
+          draft:input.action==="approve" ? parseUuid(input.reply_id) : null
         });
-      case "resolve":
-        return await updateTicket(admin, parseUuid(input.ticket_id), { status: "resolved" });
+        return !error && data === true ? json(200,{ok:true}) : json(409,{error:"review_denied"});
+      }
       default:
         throw new HttpError(400, "unknown_action");
     }
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, { error: err.code });
-    console.error("agent-reply failed:", err);
+    console.error("Support operation failed");
     return json(500, { error: "internal_error" });
   }
 });

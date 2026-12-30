@@ -1,3 +1,4 @@
+import { reviewer, risk } from "../_shared/review.ts";
 /*
 # Multi-Agent Support Desk — triage edge function
 
@@ -80,6 +81,7 @@ const POLICY_KEYS: (keyof RoutingPolicy)[] = [
 ];
 
 interface TriageLike {
+  urgent?: number;
   needs_human: number;
   frustrationScore: number;
   department: Department;
@@ -127,7 +129,7 @@ export function route(answers: TriageLike, policy: RoutingPolicy): RoutingDecisi
     firedRules.length > 0 ? "human" : (answers.department as Exclude<Department, "uncertain">);
 
   const priority: Priority =
-    answers.needs_human >= policy.urgentThreshold
+    Math.max(answers.urgent ?? 0, answers.needs_human) >= policy.urgentThreshold
       ? "P1"
       : answers.frustrationScore >= 1.5
         ? "P2"
@@ -168,7 +170,7 @@ function dailyLimit(): number {
   if (raw === undefined || raw.trim() === "") return DEFAULT_DAILY_LIMIT;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) {
-    console.error("invalid DAILY_CALL_LIMIT, using default");
+    console.error("Support operation failed");
     return DEFAULT_DAILY_LIMIT;
   }
   return n;
@@ -182,16 +184,16 @@ async function consumeCap(admin: SupabaseClient, counter: string): Promise<CapRe
   try {
     const { data, error } = await admin.rpc("increment_usage_counter", { p_fn: counter });
     if (error) {
-      console.error(`cap check failed for ${counter}:`, error.message);
+      console.error("Support operation failed");
       return "unavailable";
     }
     if (typeof data !== "number" || !Number.isInteger(data)) {
-      console.error(`cap check returned a non-integer for ${counter}:`, data);
+      console.error("Support operation failed");
       return "unavailable";
     }
     return data <= dailyLimit() ? "ok" : "daily_limit";
-  } catch (err) {
-    console.error(`cap check threw for ${counter}:`, err);
+  } catch {
+    console.error("Support operation failed");
     return "unavailable";
   }
 }
@@ -255,9 +257,9 @@ async function paidFetchJson<T>(
     let res: Response;
     try {
       res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    } catch (err) {
+    } catch {
       elapsedMs += performance.now() - startedAt;
-      console.error(`${counter}: network error on attempt ${attempt}:`, err);
+      console.error("Support operation failed");
       if (attempt < MAX_UPSTREAM_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 500 * attempt));
         continue;
@@ -266,9 +268,9 @@ async function paidFetchJson<T>(
     }
 
     if (!res.ok) {
-      const detail = await res.text().catch(() => "");
+      await res.body?.cancel();
       elapsedMs += performance.now() - startedAt;
-      console.error(`${counter}: upstream HTTP ${res.status} on attempt ${attempt}: ${detail.slice(0, 500)}`);
+      console.error("Support operation failed");
       if ((res.status === 429 || res.status === 529) && attempt < MAX_UPSTREAM_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 500 * attempt));
         continue;
@@ -280,8 +282,8 @@ async function paidFetchJson<T>(
       const data = (await res.json()) as T;
       elapsedMs += performance.now() - startedAt;
       return { ok: true, data, elapsedMs };
-    } catch (err) {
-      console.error(`${counter}: invalid JSON from upstream:`, err);
+    } catch {
+      console.error("Support operation failed");
       return { ok: false, reason: "upstream_error" };
     }
   }
@@ -389,6 +391,10 @@ function parseAnswers(raw: TypeSafeResponse) {
   const a = raw.answers ?? {};
   const dep = a.department ?? {};
   const fr = a.frustration ?? {};
+  for (const [value,max] of [[dep.confidence,1],[fr.score,3],[a.needs_human?.noul,1],[a.urgent?.noul,1]] as const) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > max)
+      throw new HttpError(422, "invalid_triage_signal");
+  }
   const urgent = typeof a.urgent?.noul === "number" ? a.urgent.noul : 0;
   const needsHuman = typeof a.needs_human?.noul === "number" ? a.needs_human.noul : 0;
 
@@ -417,11 +423,11 @@ function parseAnswers(raw: TypeSafeResponse) {
 
 /* ---------- Actions ---------- */
 
-async function createTickets(admin: SupabaseClient, input: Record<string, unknown>): Promise<Response> {
+async function createTickets(admin: SupabaseClient, actor: string, input: Record<string, unknown>): Promise<Response> {
   const list = input.tickets;
   if (!Array.isArray(list) || list.length === 0) throw new HttpError(400, "tickets are required");
   if (list.length > MAX_TICKETS_PER_REQUEST) throw new HttpError(422, "too_many_tickets");
-  const rows = list.map(parseNewTicket);
+  const rows = list.map(raw => ({...parseNewTicket(raw), owner_id: actor}));
 
   for (let i = 0; i < rows.length; i++) {
     const cap = await consumeCap(admin, WRITE_COUNTER);
@@ -433,9 +439,10 @@ async function createTickets(admin: SupabaseClient, input: Record<string, unknow
   return json(200, { tickets: data ?? [] });
 }
 
-async function triageTicket(admin: SupabaseClient, input: Record<string, unknown>): Promise<Response> {
+async function triageTicket(admin: SupabaseClient, actor: string, input: Record<string, unknown>): Promise<Response> {
   const ticketId = parseUuid(input.ticket_id);
   const policy = parsePolicy(input.policy);
+  policy.minDeptConfidence = Math.max(.6, policy.minDeptConfidence);
 
   const apiKey = Deno.env.get("TYPESAFE_API_KEY");
   if (!apiKey) return json(503, { error: "triage_not_configured" });
@@ -443,7 +450,7 @@ async function triageTicket(admin: SupabaseClient, input: Record<string, unknown
   const { data: ticket, error: ticketErr } = await admin
     .from("tickets")
     .select("*")
-    .eq("id", ticketId)
+    .eq("id", ticketId).eq("owner_id", actor).is("route", null)
     .maybeSingle();
   if (ticketErr) throw new Error(`ticket lookup failed: ${ticketErr.message}`);
   if (!ticket) return json(404, { error: "ticket_not_found" });
@@ -480,11 +487,14 @@ async function triageTicket(admin: SupabaseClient, input: Record<string, unknown
   const inputTokens = out.usage.input_tokens;
   const cost_usd = inputTokens * COST_PER_TOKEN_USD;
 
-  console.log(JSON.stringify({ model: out.model, latency_ms, input_tokens: inputTokens, cost_usd }));
 
   const answers = out.answers;
+  if (!(answers.department.confidence > 0 && answers.department.confidence <= 1)) {
+    return json(422,{error:"invalid_triage_confidence"});
+  }
   const decision = route(
     {
+      urgent: answers.urgent,
       needs_human: answers.needs_human,
       frustrationScore: answers.frustration.score,
       department: answers.department.choice,
@@ -492,32 +502,19 @@ async function triageTicket(admin: SupabaseClient, input: Record<string, unknown
     },
     policy
   );
-  const status = decision.route === "human" ? "escalated" : "open";
-
-  const { data: updatedTicket, error: updateErr } = await admin
-    .from("tickets")
-    .update({ route: decision.route, priority: decision.priority, status })
-    .eq("id", ticketId)
-    .select("*")
-    .single();
-  if (updateErr) throw new Error(`ticket update failed: ${updateErr.message}`);
-
-  const { data: triageRecord, error: triageErr } = await admin
-    .from("triage")
-    .insert({
-      ticket_id: ticketId,
-      jev_request: { questions: Object.keys(answers) },
-      jev_response: answers,
-      model: out.model,
-      latency_ms,
-      input_tokens: inputTokens,
-      cost_usd,
-      fired_rules: decision.firedRules,
-      policy,
-    })
-    .select("*")
-    .single();
-  if (triageErr) throw new Error(`triage insert failed: ${triageErr.message}`);
+  if (risk(ticket.subject + " " + ticket.body)) {
+    decision.route = "human";
+    decision.priority = "P1";
+    decision.firedRules.push({rule:"risk", detail:"Sensitive request requires review"});
+  }
+  const {data:saved,error} = await admin.rpc("record_triage", {
+    actor, target:ticketId, decision,
+    record_data: {
+      jev_request:{questions:Object.keys(answers)}, jev_response:answers,
+      model:out.model, latency_ms, input_tokens:inputTokens, cost_usd, policy,
+    }
+  });
+  if (error || !saved?.ticket || !saved?.triage_record) return json(409,{error:"triage_not_saved"});
 
   return json(200, {
     answers,
@@ -526,8 +523,8 @@ async function triageTicket(admin: SupabaseClient, input: Record<string, unknown
     latency_ms,
     cost_usd,
     decision,
-    ticket: updatedTicket,
-    triage_record: triageRecord,
+    ticket: saved.ticket,
+    triage_record: saved.triage_record,
   });
 }
 
@@ -544,21 +541,23 @@ async function handle(req: Request): Promise<Response> {
 
     const admin = adminClient();
     if (!admin) {
-      console.error("missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
+      console.error("Support operation failed");
       return json(503, { error: "service_unavailable" });
     }
 
+    const user = await reviewer(req, admin);
+    if (!user) return json(403, {error: "reviewer_required"});
     switch (input.action) {
       case "create_tickets":
-        return await createTickets(admin, input);
+        return await createTickets(admin, user.id, input);
       case "triage":
-        return await triageTicket(admin, input);
+        return await triageTicket(admin, user.id, input);
       default:
         throw new HttpError(400, "unknown_action");
     }
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, { error: err.code });
-    console.error("triage failed:", err);
+    console.error("Support operation failed");
     return json(500, { error: "internal_error" });
   }
 }
@@ -569,7 +568,7 @@ const triagePort = Deno.env.get("TRIAGE_PORT");
 if (triagePort) {
   const port = Number(triagePort);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    console.error("invalid TRIAGE_PORT");
+    console.error("Support operation failed");
     Deno.exit(1);
   }
   Deno.serve({ port, hostname: "127.0.0.1" }, handle);

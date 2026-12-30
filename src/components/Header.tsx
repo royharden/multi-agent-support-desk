@@ -1,3 +1,4 @@
+import { supabase } from "@/lib/supabase";
 import { Radio, BarChart3, BookOpen, Bot, Zap } from "lucide-react";
 
 interface Props {
@@ -18,7 +19,7 @@ export default function Header({ mockAgents, onToggleMock, page, onNavigate }: P
             </div>
             <div>
               <h1 className="text-base lg:text-lg font-semibold leading-tight text-zinc-50">
-                Multi-Agent Support Desk: <span className="text-zinc-400 font-normal">Jev triages, specialists answer, humans handle the hard ones.</span>
+                Multi-Agent Support Desk: <span className="text-zinc-400 font-normal">Specialists draft. Reviewers approve every reply.</span>
               </h1>
               <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-500">
                 <Zap className="h-3 w-3 text-sky-400" />
@@ -28,6 +29,7 @@ export default function Header({ mockAgents, onToggleMock, page, onNavigate }: P
           </div>
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
+            <button onClick={() => supabase.auth.signOut()}>Sign out</button>
             <button
               onClick={onToggleMock}
               className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
@@ -38,7 +40,7 @@ export default function Header({ mockAgents, onToggleMock, page, onNavigate }: P
               title="Jev triage always runs live; this toggles the specialist LLM agents"
             >
               <Bot className="h-4 w-4" />
-              {mockAgents ? "Mock agents" : "Live LLM"}
+              {mockAgents ? "Synthetic drafts · live triage" : "Live LLM"}
             </button>
             <nav className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
               {(
